@@ -11,7 +11,8 @@ ci = "github"
 installers = ["shell", "powershell"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
-# Publish jobs to run in CI
+# Require an explicit release dispatch.
+dispatch-releases = true
 pr-run-mode = "plan"
-# Allow manual edits to release.yml
+# Keep the reviewed-commit check in the generated release workflow.
 allow-dirty = ["ci"]
