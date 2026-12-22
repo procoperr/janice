@@ -135,34 +135,28 @@ fn create_mixed_scans(file_count: usize) -> (ScanResult, ScanResult) {
 
     let mut dest_files = Vec::new();
 
-    // First quarter: unchanged
-    for i in 0..quarter {
-        dest_files.push(source.files[i].clone());
-    }
+    dest_files.extend_from_slice(&source.files[..quarter]);
 
-    // Second quarter: modified
-    for i in quarter..quarter * 2 {
+    for (offset, file) in source.files[quarter..quarter * 2].iter().enumerate() {
         dest_files.push(FileMeta {
-            path: source.files[i].path.clone(),
-            size: source.files[i].size + 100,
-            mtime: source.files[i].mtime,
-            hash: mock_hash((i + 100000) as u64),
-            permissions: source.files[i].permissions,
+            path: file.path.clone(),
+            size: file.size + 100,
+            mtime: file.mtime,
+            hash: mock_hash((quarter + offset + 100000) as u64),
+            permissions: file.permissions,
         });
     }
 
-    // Third quarter: renamed
-    for i in quarter * 2..quarter * 3 {
+    for (offset, file) in source.files[quarter * 2..quarter * 3].iter().enumerate() {
+        let i = quarter * 2 + offset;
         dest_files.push(FileMeta {
-            path: PathBuf::from(format!("dest/renamed_{:05}.txt", i)),
-            size: source.files[i].size,
-            mtime: source.files[i].mtime,
-            hash: source.files[i].hash.clone(),
-            permissions: source.files[i].permissions,
+            path: PathBuf::from(format!("dest/renamed_{i:05}.txt")),
+            size: file.size,
+            mtime: file.mtime,
+            hash: file.hash.clone(),
+            permissions: file.permissions,
         });
     }
-
-    // Fourth quarter: deleted (not in dest)
 
     let dest = ScanResult {
         root: PathBuf::from("dest"),
