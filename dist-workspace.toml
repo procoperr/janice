@@ -16,3 +16,6 @@ dispatch-releases = true
 pr-run-mode = "plan"
 # Keep the reviewed-commit check in the generated release workflow.
 allow-dirty = ["ci"]
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
