@@ -1144,8 +1144,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let source_root = root.path().join("source");
         let dest_root = root.path().join("dest");
-        let raw = OsString::from_vec(b"aa/added-\xff\n\t".to_vec());
-        fixture(&source_root, Path::new(&raw), b"new", 0o644)?;
+        // APFS requires valid UTF-8 when creating filenames.
+        let name = if cfg!(target_vendor = "apple") {
+            OsString::from("aa/added-雪\n\t")
+        } else {
+            OsString::from_vec(b"aa/added-\xff\n\t".to_vec())
+        };
+        fixture(&source_root, Path::new(&name), b"new", 0o644)?;
         fixture(&source_root, Path::new("aa!/added"), b"new", 0o644)?;
         fixture(&source_root, Path::new("same"), b"same", 0o644)?;
         fixture(&dest_root, Path::new("same"), b"same", 0o644)?;
