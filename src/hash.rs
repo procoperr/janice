@@ -1,17 +1,30 @@
 //! Content hashing with BLAKE3 (default) or SHA-256
 //!
-//! BLAKE3: ~10 GB/s single-threaded, highly parallelizable
-//! SHA-256: ~500 MB/s single-threaded
-//!
-//! Streaming I/O ensures constant memory usage regardless of file size.
+//! Streaming I/O bounds memory use independently of file size.
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::path::Path;
 
-// 256KB: optimal for SSD read-ahead and BLAKE3 chunk processing
-const HASH_BUFFER_SIZE: usize = 256 * 1024;
+#[cfg(not(any(feature = "blake3", feature = "sha256")))]
+compile_error!("At least one hash algorithm must be enabled");
+
+pub(crate) const HASH_BUFFER_SIZE: usize = 256 * 1024;
+#[cfg(feature = "blake3")]
+const PARALLEL_CHUNK_SIZE: usize = 1024 * 1024;
+
+pub(crate) fn prepare_buffer(buffer: &mut Vec<u8>, size: u64) {
+    #[cfg(feature = "blake3")]
+    if size >= 4 * PARALLEL_CHUNK_SIZE as u64
+        && buffer.len() < PARALLEL_CHUNK_SIZE
+        && rayon::current_num_threads() > 1
+    {
+        buffer.resize(PARALLEL_CHUNK_SIZE, 0);
+    }
+    #[cfg(not(feature = "blake3"))]
+    let _ = (buffer, size);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContentHash {
@@ -46,30 +59,17 @@ impl ContentHash {
 
 impl fmt::Display for ContentHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            #[cfg(feature = "blake3")]
-            ContentHash::Blake3(bytes) => {
-                for byte in bytes {
-                    write!(f, "{byte:02x}")?;
-                }
-                Ok(())
-            },
-            #[cfg(feature = "sha256")]
-            ContentHash::Sha256(bytes) => {
-                for byte in bytes {
-                    write!(f, "{byte:02x}")?;
-                }
-                Ok(())
-            },
+        for byte in self.as_bytes() {
+            write!(f, "{byte:02x}")?;
         }
+        Ok(())
     }
 }
 
 /// A hasher that can compute content hashes using streaming I/O
 ///
-/// The hasher uses the default algorithm based on feature flags:
-/// - BLAKE3 if `blake3` feature is enabled (default)
-/// - SHA-256 if `sha256` feature is enabled
+/// BLAKE3 is selected whenever its feature is enabled. A SHA-256-only
+/// build selects SHA-256.
 ///
 /// ## Example
 ///
@@ -86,104 +86,84 @@ impl fmt::Display for ContentHash {
 /// # }
 /// ```
 pub struct Hasher {
-    inner: HasherImpl,
-}
-
-/// Internal hasher implementation
-#[allow(dead_code)]
-enum HasherImpl {
     #[cfg(feature = "blake3")]
-    Blake3(Box<blake3::Hasher>),
-
-    #[cfg(feature = "sha256")]
-    Sha256(sha2::Sha256),
+    inner: blake3::Hasher,
+    #[cfg(all(feature = "sha256", not(feature = "blake3")))]
+    inner: sha2::Sha256,
 }
 
 impl Hasher {
-    /// Create a new hasher with the default algorithm
+    /// Create a new hasher with the default algorithm.
     pub fn new() -> Self {
-        #[cfg(feature = "blake3")]
-        {
-            Self {
-                inner: HasherImpl::Blake3(Box::new(blake3::Hasher::new())),
-            }
-        }
-
-        #[cfg(all(feature = "sha256", not(feature = "blake3")))]
-        {
-            use sha2::Digest;
-            Self {
-                inner: HasherImpl::Sha256(sha2::Sha256::new()),
-            }
-        }
-
-        #[cfg(not(any(feature = "blake3", feature = "sha256")))]
-        {
-            compile_error!("At least one hash algorithm must be enabled");
-        }
+        Self { inner: Default::default() }
     }
 
-    /// Update hasher with data from a byte slice
+    /// Update the digest with a slice of bytes.
     pub fn update(&mut self, data: &[u8]) {
-        match &mut self.inner {
-            #[cfg(feature = "blake3")]
-            HasherImpl::Blake3(hasher) => {
-                hasher.update(data);
-            },
-            #[cfg(feature = "sha256")]
-            HasherImpl::Sha256(hasher) => {
-                use sha2::Digest;
-                hasher.update(data);
-            },
-        }
+        #[cfg(feature = "blake3")]
+        self.inner.update(data);
+        #[cfg(all(feature = "sha256", not(feature = "blake3")))]
+        sha2::Digest::update(&mut self.inner, data);
     }
 
-    /// Hash the contents of a file using streaming I/O
-    ///
-    /// This method reads the file in chunks of HASH_BUFFER_SIZE bytes,
-    /// ensuring constant memory usage regardless of file size.
-    ///
-    /// # Performance
-    ///
-    /// - Uses double-buffered I/O (BufReader + manual buffer) for optimal throughput
-    /// - 256KB buffer size optimized for modern SSDs and BLAKE3
-    /// - Minimal allocations (single reusable buffer)
-    /// - Efficient for files of any size (KB to TB)
-    /// - Typical throughput: 2-4 GB/s on modern hardware
+    pub(crate) fn update_chunk(&mut self, data: &[u8]) {
+        #[cfg(feature = "blake3")]
+        if data.len() >= PARALLEL_CHUNK_SIZE && rayon::current_num_threads() > 1 {
+            self.inner.update_rayon(data);
+            return;
+        }
+
+        self.update(data);
+    }
+
+    /// Hash the contents of a file using a fixed-size read buffer.
     pub fn hash_file(&mut self, path: &Path) -> io::Result<()> {
         let file = File::open(path)?;
-        let mut reader = BufReader::with_capacity(HASH_BUFFER_SIZE, file);
         let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
+        prepare_buffer(&mut buffer, file.metadata()?.len());
+        self.hash_reader(file, &mut buffer)
+    }
 
+    pub(crate) fn hash_reader(
+        &mut self,
+        mut reader: impl Read,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
         loop {
-            let bytes_read = reader.read(&mut buffer)?;
+            let bytes_read = match reader.read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if bytes_read == 0 {
-                break;
+                return Ok(());
             }
-            self.update(&buffer[..bytes_read]);
+            self.update_chunk(&buffer[..bytes_read]);
         }
+    }
 
-        Ok(())
+    #[cfg(all(unix, feature = "blake3"))]
+    pub(crate) fn snapshot(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+
+    #[cfg(all(unix, feature = "blake3"))]
+    pub(crate) fn prefix_hash(&self) -> ContentHash {
+        ContentHash::Blake3(*self.inner.finalize().as_bytes())
     }
 
     /// Finalize the hash and return the result
     ///
     /// This consumes the hasher and returns the computed hash.
     pub fn finalize(self) -> ContentHash {
-        match self.inner {
-            #[cfg(feature = "blake3")]
-            HasherImpl::Blake3(hasher) => {
-                let hash = hasher.finalize();
-                ContentHash::Blake3(*hash.as_bytes())
-            },
-            #[cfg(feature = "sha256")]
-            HasherImpl::Sha256(hasher) => {
-                use sha2::Digest;
-                let hash = hasher.finalize();
-                let mut bytes = [0u8; 32];
-                bytes.copy_from_slice(&hash);
-                ContentHash::Sha256(bytes)
-            },
+        #[cfg(feature = "blake3")]
+        {
+            ContentHash::Blake3(*self.inner.finalize().as_bytes())
+        }
+        #[cfg(all(feature = "sha256", not(feature = "blake3")))]
+        {
+            use sha2::Digest;
+
+            ContentHash::Sha256(self.inner.finalize().into())
         }
     }
 }

@@ -1,15 +1,14 @@
 //! Core synchronization logic for scanning, diffing, and syncing directories.
 
-use crate::hash::{ContentHash, Hasher};
-use crate::io::{
-    atomic_copy_file_with_metadata, fsync_directory, generate_temp_path, remove_file_safe,
-    SyncJournal, JAN_JOURNAL_FILE, JAN_TEMP_DIR,
-};
+use crate::hash::{prepare_buffer, ContentHash, Hasher, HASH_BUFFER_SIZE};
+use crate::receiver::{open_regular, Receiver};
 use ahash::{HashMap, HashMapExt};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use cap_std::{ambient_authority, fs::Dir};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use thiserror::Error;
@@ -67,7 +66,7 @@ impl ScanResult {
 }
 
 /// Result of comparing two scans
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DiffResult {
     /// Files present in source but not in destination
     pub added: Vec<FileMeta>,
@@ -86,7 +85,7 @@ pub struct SyncOptions {
     pub delete_removed: bool,
     /// Preserve file timestamps
     pub preserve_timestamps: bool,
-    /// Verify file hash after copying
+    /// Verify staged bytes by reading them back before publication
     pub verify_after_copy: bool,
 }
 
@@ -100,22 +99,11 @@ impl Default for SyncOptions {
     }
 }
 
-/// Scan a directory and compute content hashes for all files
+/// Scan a directory and compute content hashes for regular files.
 ///
-/// This function walks the directory tree in parallel, computing content hashes
-/// for each file using streaming I/O to minimize memory usage.
-///
-/// # Arguments
-///
-/// * `root` - Root directory to scan
-/// * `exclude_patterns` - Optional glob patterns to exclude from scan
-///
-/// # Performance
-///
-/// - Uses `ignore` crate for parallel directory traversal
-/// - Hashes files in parallel using `rayon`
-/// - Streaming hash computation for constant memory usage
-/// - Respects .gitignore patterns for efficiency
+/// Directory enumeration and hashing run in parallel. Each worker streams
+/// file content through a reusable buffer. The result retains one record per
+/// included file.
 pub fn scan_directory(root: &Path) -> Result<ScanResult> {
     scan_directory_with_excludes(root, &[])
 }
@@ -125,216 +113,287 @@ pub fn scan_directory_with_excludes(
     root: &Path,
     exclude_patterns: &[String],
 ) -> Result<ScanResult> {
-    if !root.exists() {
-        return Err(SyncError::InvalidPath(format!(
-            "Directory does not exist: {}",
-            root.display()
-        ))
-        .into());
+    let root_metadata = match fs::metadata(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SyncError::InvalidPath(format!(
+                "Directory does not exist: {}",
+                root.display()
+            ))
+            .into());
+        },
+        result => result.with_context(|| format!("Cannot inspect {}", root.display()))?,
+    };
+    if !root_metadata.is_dir() {
+        return Err(SyncError::InvalidPath(format!("Not a directory: {}", root.display())).into());
     }
 
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+    let directory = Dir::open_ambient_dir(root, ambient_authority())
+        .with_context(|| format!("Cannot open {}", root.display()))?;
+    scan_with_dir(root, &directory, exclude_patterns)
+}
 
-    // Add custom exclude patterns
-    let mut override_builder = ignore::overrides::OverrideBuilder::new(root);
-    for pattern in exclude_patterns {
-        override_builder.add(&format!("!{}", pattern)).map_err(|e| {
-            SyncError::InvalidPath(format!("Invalid exclude pattern '{}': {}", pattern, e))
-        })?;
-    }
+pub(crate) fn scan_with_dir(
+    root: &Path,
+    directory: &Dir,
+    exclude_patterns: &[String],
+) -> Result<ScanResult> {
+    hash_paths(root, directory, crate::walk::paths(directory, exclude_patterns)?)
+}
 
-    // Auto-exclude Janice internal files
-    override_builder
-        .add(&format!("!{JAN_TEMP_DIR}"))
-        .map_err(|e| SyncError::InvalidPath(format!("Internal exclude failed: {e}")))?;
-    override_builder
-        .add(&format!("!{JAN_JOURNAL_FILE}"))
-        .map_err(|e| SyncError::InvalidPath(format!("Internal exclude failed: {e}")))?;
+/// Compare matching paths by size, modification time, and access bits before hashing.
+pub fn scan_quick(
+    source: &Path,
+    dest: &Path,
+    exclude_patterns: &[String],
+) -> Result<(ScanResult, ScanResult)> {
+    let directory = Dir::open_ambient_dir(dest, ambient_authority())?;
+    scan_quick_with_dir(source, dest, &directory, exclude_patterns)
+}
 
-    if let Ok(overrides) = override_builder.build() {
-        builder.overrides(overrides);
-    }
+pub(crate) fn scan_quick_with_dir(
+    source: &Path,
+    dest: &Path,
+    dest_directory: &Dir,
+    exclude_patterns: &[String],
+) -> Result<(ScanResult, ScanResult)> {
+    let source_directory = Dir::open_ambient_dir(source, ambient_authority())?;
+    let mut source_paths =
+        crate::walk::paths(&source_directory, exclude_patterns)?.into_iter().peekable();
+    let mut dest_paths =
+        crate::walk::paths(dest_directory, exclude_patterns)?.into_iter().peekable();
 
-    let walker = builder.build_parallel();
+    let mut source_candidates = Vec::new();
+    let mut dest_candidates = Vec::new();
+    let mut common = Vec::new();
 
-    let files = std::sync::Mutex::new(Vec::with_capacity(1024));
-
-    walker.run(|| {
-        Box::new(|entry_result| {
-            if let Ok(entry) = entry_result {
-                if let Some(file_type) = entry.file_type() {
-                    if file_type.is_file() {
-                        files.lock().unwrap().push(entry.path().to_path_buf());
-                    }
-                }
-            }
-            ignore::WalkState::Continue
-        })
-    });
-
-    let file_paths = files.into_inner().unwrap();
-
-    // Hash files in parallel
-    let file_metas: Vec<Result<FileMeta>> = file_paths
-        .par_iter()
-        .map(|path| {
-            let metadata = fs::metadata(path)?;
-            let size = metadata.len();
-            let mtime = metadata.modified()?;
-
-            // Get permissions on Unix systems
-            #[cfg(unix)]
-            let permissions = {
-                use std::os::unix::fs::PermissionsExt;
-                Some(metadata.permissions().mode())
-            };
-            #[cfg(not(unix))]
-            let permissions = None;
-
-            // Compute content hash using streaming
-            let mut hasher = Hasher::new();
-            hasher.hash_file(path)?;
-            let hash = hasher.finalize();
-
-            // Make path relative to root
-            let rel_path = path
-                .strip_prefix(root)
-                .map_err(|_| {
-                    SyncError::InvalidPath(format!("Path not under root: {}", path.display()))
-                })?
-                .to_path_buf();
-
-            Ok(FileMeta {
-                path: rel_path,
-                size,
-                mtime,
-                hash,
-                permissions,
-            })
-        })
-        .collect();
-
-    // Collect results, logging errors but not failing the entire scan
-    let mut successful_files = Vec::new();
-    let mut error_count = 0;
-
-    for result in file_metas {
-        match result {
-            Ok(meta) => successful_files.push(meta),
-            Err(e) => {
-                error_count += 1;
-                eprintln!("Warning: Failed to process file: {e}");
+    while let (Some(a), Some(b)) = (source_paths.peek(), dest_paths.peek()) {
+        match a.cmp(b) {
+            std::cmp::Ordering::Less => source_candidates.extend(source_paths.next()),
+            std::cmp::Ordering::Greater => dest_candidates.extend(dest_paths.next()),
+            std::cmp::Ordering::Equal => {
+                common.extend(source_paths.next());
+                dest_paths.next();
             },
         }
     }
+    source_candidates.extend(source_paths);
+    dest_candidates.extend(dest_paths);
 
-    if error_count > 0 {
-        eprintln!("Warning: {error_count} files could not be processed");
+    let changed = common
+        .into_par_iter()
+        .filter_map(|path| {
+            match metadata_match(&source_directory, dest_directory, &path, false)
+                .with_context(|| format!("Cannot compare metadata for {}", path.display()))
+            {
+                Ok(true) => None,
+                Ok(false) => Some(Ok(path)),
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    source_candidates.extend(changed.iter().cloned());
+    dest_candidates.extend(changed);
+
+    Ok((
+        hash_paths(source, &source_directory, source_candidates)?,
+        hash_paths(dest, dest_directory, dest_candidates)?,
+    ))
+}
+
+pub(crate) fn metadata_match(
+    source: &Dir,
+    dest: &Dir,
+    path: &Path,
+    hard_links: bool,
+) -> std::io::Result<bool> {
+    let source = source.symlink_metadata(path)?;
+    let dest = dest.symlink_metadata(path)?;
+    if !source.is_file() || !dest.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected regular files",
+        ));
     }
+    #[cfg(unix)]
+    let permissions_match = {
+        use cap_std::fs::MetadataExt;
+
+        if hard_links && (source.nlink() > 1 || dest.nlink() > 1) {
+            return Ok(false);
+        }
+        source.mode() & 0o777 == dest.mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let permissions_match = {
+        let _ = hard_links;
+        true
+    };
+
+    Ok(source.len() == dest.len() && source.modified()? == dest.modified()? && permissions_match)
+}
+
+fn hash_paths(root: &Path, directory: &Dir, paths: Vec<PathBuf>) -> Result<ScanResult> {
+    let mut files = paths
+        .into_par_iter()
+        .map_init(
+            || vec![0u8; HASH_BUFFER_SIZE],
+            |buffer, path| hash_path(directory, path, buffer),
+        )
+        .collect::<Result<Vec<_>>>()?;
+
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
     Ok(ScanResult {
         root: root.to_path_buf(),
-        files: successful_files,
+        files,
         scan_time: SystemTime::now(),
     })
 }
 
-/// Compare two scan results and identify differences
-///
-/// This function performs intelligent diff computation with rename detection:
-/// 1. Build hash maps for fast lookup
-/// 2. Identify added/removed/modified files
-/// 3. Detect renames by matching content hashes
-/// 4. Use path similarity as fallback for ambiguous renames
-///
-/// # Performance
-///
-/// - O(n) hash map construction
-/// - O(1) lookups for most operations
-/// - Rename detection is O(n*m) worst case but typically O(n) with hash matching
+pub(crate) fn hash_path(directory: &Dir, path: PathBuf, buffer: &mut Vec<u8>) -> Result<FileMeta> {
+    let (file, metadata) = open_regular(directory, &path)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
+    hash_opened(file, metadata, path, buffer)
+}
+
+pub(crate) fn hash_opened(
+    file: fs::File,
+    metadata: fs::Metadata,
+    path: PathBuf,
+    buffer: &mut Vec<u8>,
+) -> Result<FileMeta> {
+    let size = metadata.len();
+    let mtime = metadata.modified()?;
+
+    // Get permissions on Unix systems
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode())
+    };
+    #[cfg(not(unix))]
+    let permissions = None;
+
+    // Compute content hash using streaming
+    let mut hasher = Hasher::new();
+    prepare_buffer(buffer, size);
+    let read_limit = size.saturating_add(1);
+    let mut contents = (&file).take(read_limit);
+    hasher
+        .hash_reader(&mut contents, buffer)
+        .with_context(|| format!("Cannot hash {}", path.display()))?;
+    let current = file
+        .metadata()
+        .with_context(|| format!("Cannot revalidate {}", path.display()))?;
+    let changed = read_limit - contents.limit() != size
+        || current.len() != size
+        || current.modified()? != mtime;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+
+        changed
+            || (metadata.ctime(), metadata.ctime_nsec()) != (current.ctime(), current.ctime_nsec())
+    };
+    if changed {
+        return Err(
+            SyncError::HashError(format!("File changed during scan: {}", path.display(),)).into()
+        );
+    }
+    let hash = hasher.finalize();
+
+    Ok(FileMeta { path, size, mtime, hash, permissions })
+}
+
+/// Compare two scans and match any rename candidates by content digest.
 pub fn diff_scans(source: &ScanResult, dest: &ScanResult) -> Result<DiffResult> {
-    // O(n) lookups via hash maps
-    let source_by_path: HashMap<&PathBuf, &FileMeta> =
-        HashMap::from_iter(source.files.iter().map(|f| (&f.path, f)));
-    let dest_by_path: HashMap<&PathBuf, &FileMeta> =
-        HashMap::from_iter(dest.files.iter().map(|f| (&f.path, f)));
+    compare(source, dest, |source, dest| source.hash == dest.hash)
+}
 
-    let mut source_by_hash: HashMap<&ContentHash, Vec<&FileMeta>> =
-        HashMap::with_capacity(source.files.len());
-    for file in &source.files {
-        source_by_hash
-            .entry(&file.hash)
-            .or_insert_with(|| Vec::with_capacity(2))
-            .push(file);
+/// Compare content, permission bits, and optionally modification times.
+pub fn diff_scans_with_metadata(
+    source: &ScanResult,
+    dest: &ScanResult,
+    preserve_timestamps: bool,
+) -> Result<DiffResult> {
+    compare(source, dest, |source, dest| same_file(source, dest, preserve_timestamps))
+}
+
+pub(crate) fn same_file(source: &FileMeta, dest: &FileMeta, preserve_timestamps: bool) -> bool {
+    source.hash == dest.hash
+        && (!preserve_timestamps || source.mtime == dest.mtime)
+        && source.permissions.map(|mode| mode & 0o777) == dest.permissions.map(|mode| mode & 0o7777)
+}
+
+fn compare(
+    source: &ScanResult,
+    dest: &ScanResult,
+    matches: impl Fn(&FileMeta, &FileMeta) -> bool,
+) -> Result<DiffResult> {
+    let mut diff = DiffResult::default();
+
+    if source.files.len() == dest.files.len()
+        && source
+            .files
+            .iter()
+            .zip(&dest.files)
+            .all(|(source, dest)| source.path == dest.path && matches(source, dest))
+    {
+        return Ok(diff);
     }
 
-    let mut dest_by_hash: HashMap<&ContentHash, Vec<&FileMeta>> =
-        HashMap::with_capacity(dest.files.len());
-    for file in &dest.files {
-        dest_by_hash
-            .entry(&file.hash)
-            .or_insert_with(|| Vec::with_capacity(2))
-            .push(file);
+    let mut unmatched: HashMap<&Path, &FileMeta> =
+        HashMap::from_iter(dest.files.iter().map(|file| (file.path.as_path(), file)));
+    let mut additions = Vec::new();
+
+    for source in &source.files {
+        match unmatched.remove(source.path.as_path()) {
+            Some(dest) if !matches(source, dest) => diff.modified.push(source.clone()),
+            Some(_) => (),
+            None => additions.push(source),
+        }
     }
 
-    let mut added = Vec::with_capacity(source.files.len() / 10);
-    let mut removed = Vec::with_capacity(dest.files.len() / 10);
-    let mut modified = Vec::with_capacity(source.files.len() / 20);
-    let mut renamed = Vec::with_capacity(source.files.len() / 50);
-    let mut processed_dest_paths = HashSet::with_capacity(dest.files.len());
+    let mut removals: Vec<_> = unmatched.into_values().map(Some).collect();
+    removals.sort_unstable_by(|a, b| a.map(|file| &file.path).cmp(&b.map(|file| &file.path)));
+    additions.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    diff.modified.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
-    for source_file in &source.files {
-        if let Some(dest_file) = dest_by_path.get(&source_file.path) {
-            if source_file.hash != dest_file.hash {
-                modified.push(source_file.clone());
-            }
-            processed_dest_paths.insert(&dest_file.path);
-        } else {
-            // Not at same path - check if renamed or new
-            if let Some(dest_files_with_hash) = dest_by_hash.get(&source_file.hash) {
-                // Same content exists - find best path match
-                let mut best_match: Option<&FileMeta> = None;
-                let mut best_score = 0.0;
-
-                for candidate in dest_files_with_hash {
-                    if processed_dest_paths.contains(&candidate.path) {
-                        continue;
-                    }
-
-                    let score = path_similarity(&source_file.path, &candidate.path);
-                    if score > best_score {
-                        best_score = score;
-                        best_match = Some(candidate);
-                    }
-                }
-
-                if let Some(matched_dest) = best_match {
-                    renamed.push(((*matched_dest).clone(), source_file.clone()));
-                    processed_dest_paths.insert(&matched_dest.path);
-                } else {
-                    added.push(source_file.clone());
-                }
-            } else {
-                added.push(source_file.clone());
+    let mut by_hash = HashMap::<&ContentHash, Vec<(usize, &Path)>>::new();
+    if !additions.is_empty() {
+        for (index, file) in removals.iter().enumerate().rev() {
+            if let Some(file) = file {
+                by_hash.entry(&file.hash).or_default().push((index, &file.path));
             }
         }
     }
 
-    // Find removed files (in dest but not in source, and not part of a rename)
-    for dest_file in &dest.files {
-        if !source_by_path.contains_key(&dest_file.path)
-            && !processed_dest_paths.contains(&dest_file.path)
-        {
-            removed.push(dest_file.clone());
+    const MAX_SCORED_CANDIDATES: usize = 32;
+    for source in additions {
+        let candidate = by_hash.get_mut(&source.hash).and_then(|candidates| {
+            if candidates.len() <= 1 || candidates.len() > MAX_SCORED_CANDIDATES {
+                return candidates.pop();
+            }
+
+            let best = candidates
+                .iter()
+                .enumerate()
+                .map(|(index, (_, path))| (index, *path, path_similarity(&source.path, path)))
+                .max_by(|(_, a, score_a), (_, b, score_b)| {
+                    score_a.total_cmp(score_b).then_with(|| b.cmp(a))
+                })
+                .map(|(index, _, _)| index)?;
+            Some(candidates.swap_remove(best))
+        });
+
+        match candidate.and_then(|(index, _)| removals[index].take()) {
+            Some(basis) => diff.renamed.push((basis.clone(), source.clone())),
+            None => diff.added.push(source.clone()),
         }
     }
 
-    Ok(DiffResult { added, removed, modified, renamed })
+    diff.removed.extend(removals.into_iter().flatten().cloned());
+    Ok(diff)
 }
 
 /// Compute path similarity score between two paths (0.0 to 1.0)
@@ -393,9 +452,8 @@ fn simple_string_similarity(s1: &str, s2: &str) -> f64 {
 
 /// Synchronize changes from source to destination based on diff results
 ///
-/// Uses atomic file operations (write-to-temp, fsync, rename) to ensure
-/// the destination is never left in a corrupted state. A journal tracks
-/// in-progress operations for crash recovery.
+/// Stages and syncs files before publication. Copies are published before
+/// the receiver removes obsolete paths.
 ///
 /// # Arguments
 ///
@@ -409,154 +467,7 @@ pub fn sync_changes(
     diff: &DiffResult,
     options: &SyncOptions,
 ) -> Result<()> {
-    let temp_dir = dest_root.join(JAN_TEMP_DIR);
-    let journal_path = dest_root.join(JAN_JOURNAL_FILE);
-
-    // Recover from any prior interrupted sync
-    SyncJournal::recover(&journal_path, &temp_dir)
-        .map_err(|e| anyhow::anyhow!("Journal recovery failed: {e}"))?;
-
-    fs::create_dir_all(&temp_dir)
-        .map_err(|e| anyhow::anyhow!("Can't create {}: {}", temp_dir.display(), e))?;
-
-    let journal = SyncJournal::create(journal_path)
-        .map_err(|e| anyhow::anyhow!("Can't create journal: {e}"))?;
-
-    // Track directories that were written to for batch dir fsync
-    let written_dirs: std::sync::Mutex<HashSet<PathBuf>> = std::sync::Mutex::new(HashSet::new());
-
-    // Copy added + modified files
-    let files_to_copy: Vec<&FileMeta> = diff.added.iter().chain(diff.modified.iter()).collect();
-
-    let copy_result = files_to_copy.par_iter().try_for_each(|file| {
-        let source_path = source_root.join(&file.path);
-        let dest_path = dest_root.join(&file.path);
-
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| anyhow::anyhow!("Can't create {}: {}", parent.display(), e))?;
-            written_dirs.lock().unwrap().insert(parent.to_path_buf());
-        }
-
-        let temp_path = generate_temp_path(&temp_dir);
-        journal
-            .record_pending("COPY", &temp_path, &dest_path)
-            .map_err(|e| anyhow::anyhow!("Journal write failed: {e}"))?;
-
-        let expected_hash = if options.verify_after_copy {
-            Some(&file.hash)
-        } else {
-            None
-        };
-
-        atomic_copy_file_with_metadata(
-            &source_path,
-            &dest_path,
-            &temp_path,
-            options.preserve_timestamps,
-            options.verify_after_copy,
-            expected_hash,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Copy failed ({} -> {}): {e}",
-                source_path.display(),
-                dest_path.display(),
-            )
-        })?;
-
-        journal
-            .record_committed("COPY", &temp_path, &dest_path)
-            .map_err(|e| anyhow::anyhow!("Journal write failed: {e}"))?;
-
-        Ok::<_, anyhow::Error>(())
-    });
-
-    if let Err(e) = copy_result {
-        let _ = journal.remove();
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(e);
-    }
-
-    // Renames: atomic copy to new location, remove old
-    let rename_result = diff.renamed.par_iter().try_for_each(|(old, new)| {
-        let source_path = source_root.join(&new.path);
-        let dest_path = dest_root.join(&new.path);
-
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| anyhow::anyhow!("Can't create {}: {}", parent.display(), e))?;
-            written_dirs.lock().unwrap().insert(parent.to_path_buf());
-        }
-
-        let temp_path = generate_temp_path(&temp_dir);
-        journal
-            .record_pending("RENAME", &temp_path, &dest_path)
-            .map_err(|e| anyhow::anyhow!("Journal write failed: {e}"))?;
-
-        let expected_hash = if options.verify_after_copy {
-            Some(&new.hash)
-        } else {
-            None
-        };
-
-        atomic_copy_file_with_metadata(
-            &source_path,
-            &dest_path,
-            &temp_path,
-            options.preserve_timestamps,
-            options.verify_after_copy,
-            expected_hash,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Rename failed ({} -> {}): {e}",
-                source_path.display(),
-                dest_path.display(),
-            )
-        })?;
-
-        let old_dest_path = dest_root.join(&old.path);
-        remove_file_safe(&old_dest_path)
-            .map_err(|e| anyhow::anyhow!("Can't remove {}: {}", old_dest_path.display(), e))?;
-
-        journal
-            .record_committed("RENAME", &temp_path, &dest_path)
-            .map_err(|e| anyhow::anyhow!("Journal write failed: {e}"))?;
-
-        Ok::<_, anyhow::Error>(())
-    });
-
-    if let Err(e) = rename_result {
-        let _ = journal.remove();
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(e);
-    }
-
-    // Deletes
-    if options.delete_removed {
-        for file in &diff.removed {
-            let dest_path = dest_root.join(&file.path);
-            remove_file_safe(&dest_path)
-                .map_err(|e| anyhow::anyhow!("Can't delete {}: {}", dest_path.display(), e))?;
-            if let Some(parent) = dest_path.parent() {
-                written_dirs.lock().unwrap().insert(parent.to_path_buf());
-            }
-        }
-    }
-
-    // Batch directory fsync — persist all renames
-    let dirs = written_dirs.into_inner().unwrap();
-    for dir in &dirs {
-        if let Err(e) = fsync_directory(dir) {
-            eprintln!("Warning: directory fsync failed for {}: {e}", dir.display());
-        }
-    }
-
-    // Clean exit
-    let _ = journal.remove();
-    let _ = fs::remove_dir_all(&temp_dir);
-
+    Receiver::open(dest_root)?.apply_diff(source_root, None, diff, options)?;
     Ok(())
 }
 
