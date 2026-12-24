@@ -45,11 +45,13 @@ impl Scratch {
                         ),
                     )
                 })?;
-                if self.0.roots.iter().any(|root| directory.starts_with(root)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Scratch must be outside the synchronized trees",
-                    ));
+                for root in &self.0.roots {
+                    if directory.starts_with(root.canonicalize()?) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Scratch must be outside the synchronized trees",
+                        ));
+                    }
                 }
                 let available = fs4::available_space(&directory)?;
                 Ok((directory, available))
@@ -539,6 +541,20 @@ mod tests {
             .set(Ok((path.to_path_buf(), limit)))
             .expect("empty scratch state");
         scratch
+    }
+
+    #[test]
+    fn scratch_rejects_an_aliased_sync_root() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("dest");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&dest)?;
+        std::os::unix::fs::symlink(&dest, &alias)?;
+
+        let scratch = Scratch::new(dest, [alias.as_path()]);
+        let error = scratch.location().expect_err("scratch must be outside the sync root");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
     }
 
     #[test]
