@@ -1,7 +1,14 @@
 use std::fs;
+use std::path::Path;
 use std::process::Command;
+use std::time::SystemTime;
 
 use tempfile::tempdir;
+
+fn set_modified(path: &Path, time: SystemTime) -> std::io::Result<()> {
+    // Windows requires write-attributes access to set timestamps.
+    fs::OpenOptions::new().write(true).open(path)?.set_modified(time)
+}
 
 #[test]
 fn rename_removes_old_path_only_with_delete() -> std::io::Result<()> {
@@ -144,8 +151,10 @@ fn recovery_preserves_completed_files() -> std::io::Result<()> {
     fs::create_dir_all(&staging)?;
     fs::write(source.join("complete.txt"), b"complete")?;
     fs::write(dest.join("complete.txt"), b"complete")?;
-    fs::File::open(dest.join("complete.txt"))?
-        .set_modified(fs::metadata(source.join("complete.txt"))?.modified()?)?;
+    set_modified(
+        &dest.join("complete.txt"),
+        fs::metadata(source.join("complete.txt"))?.modified()?,
+    )?;
     fs::write(staging.join("111-0.tmp"), b"incomplete")?;
     fs::write(staging.join("unrelated.txt"), b"unrelated")?;
 
@@ -215,7 +224,7 @@ fn changed_source_content_is_rejected_even_with_the_same_size_and_time() -> anyh
     let diff = janice::diff_scans(&scanned, &observed)?;
 
     fs::write(&path, b"new")?;
-    fs::File::open(&path)?.set_modified(scanned.files[0].mtime)?;
+    set_modified(&path, scanned.files[0].mtime)?;
     let outcome = receiver.apply(&source, &observed, &diff, &janice::SyncOptions::default());
 
     let error = outcome.expect_err("the published content must match the plan");
@@ -228,7 +237,7 @@ fn changed_source_content_is_rejected_even_with_the_same_size_and_time() -> anyh
 #[test]
 fn metadata_only_update_leaves_hard_link_untouched() -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     let dir = tempdir()?;
     let source = dir.path().join("source");
@@ -242,7 +251,7 @@ fn metadata_only_update_leaves_hard_link_untouched() -> std::io::Result<()> {
     fs::write(&source_file, b"same content")?;
     fs::set_permissions(&source_file, fs::Permissions::from_mode(0o600))?;
     let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    fs::File::open(&source_file)?.set_modified(modified)?;
+    set_modified(&source_file, modified)?;
     fs::write(&dest_file, b"same content")?;
     fs::set_permissions(&dest_file, fs::Permissions::from_mode(0o644))?;
     fs::hard_link(&dest_file, &alias)?;
@@ -286,7 +295,7 @@ fn replacement_preserves_destination_changed_after_scan() -> anyhow::Result<()> 
 
 #[test]
 fn quick_comparison_is_opt_in() -> std::io::Result<()> {
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     let dir = tempdir()?;
     let source = dir.path().join("source");
@@ -298,8 +307,8 @@ fn quick_comparison_is_opt_in() -> std::io::Result<()> {
     fs::write(&source_file, b"one")?;
     fs::write(&dest_file, b"two")?;
     let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    fs::File::open(&source_file)?.set_modified(modified)?;
-    fs::File::open(&dest_file)?.set_modified(modified)?;
+    set_modified(&source_file, modified)?;
+    set_modified(&dest_file, modified)?;
 
     let quick = Command::new(env!("CARGO_BIN_EXE_jan"))
         .args([&source, &dest])
@@ -518,10 +527,10 @@ fn verbose_dry_run_counts_matching_files() -> std::io::Result<()> {
     for root in [&source, &dest] {
         fs::create_dir(root)?;
         fs::write(root.join("matching"), b"same")?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(root.join("matching"))?
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))?;
+        set_modified(
+            &root.join("matching"),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )?;
     }
     fs::write(source.join("changed"), b"new")?;
     fs::write(dest.join("changed"), b"old")?;
