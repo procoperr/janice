@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/procoperr/janice/compare/v0.3.0...v0.4.0) (2026-12-24)
+
+
+### Features
+
+* add recoverable local and ssh sync ([4bcc6f9](https://github.com/procoperr/janice/commit/4bcc6f9a90490b7c3dc844f364310bafaa2efb63))
+
+
+### Bug Fixes
+
+* resolve sync roots before checking scratch placement ([e6ef59a](https://github.com/procoperr/janice/commit/e6ef59a659867ad18799bbf6b43d244e1ee51254))
+
 ## [0.3.0](https://github.com/procoperr/janice/compare/v0.2.0...v0.3.0) (2026-02-22)
 
 
