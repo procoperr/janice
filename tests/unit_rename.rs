@@ -356,3 +356,41 @@ fn test_dest_empty() {
     assert_eq!(diff.added.len(), 2);
     assert_eq!(diff.renamed.len(), 0);
 }
+
+#[test]
+fn rename_cannot_consume_a_path_still_required_by_source() {
+    let source = make_scan(vec![
+        make_file_meta("copy/file.txt", b"identical"),
+        make_file_meta("original/file.txt", b"identical"),
+    ]);
+    let dest = make_scan(vec![make_file_meta("original/file.txt", b"identical")]);
+
+    let diff = diff_scans(&source, &dest).unwrap();
+    assert!(diff.renamed.is_empty());
+    assert!(diff.removed.is_empty());
+    assert_eq!(diff.added.len(), 1);
+    assert_eq!(diff.added[0].path, PathBuf::from("copy/file.txt"));
+}
+
+#[test]
+fn duplicate_rename_plan_has_stable_pairs() {
+    let files = |prefix| {
+        (0..256)
+            .map(|i| make_file_meta(&format!("{prefix}/file-{i:03}.txt"), b"same content"))
+            .collect::<Vec<_>>()
+    };
+    let source = make_scan(files("source"));
+    let dest = make_scan(files("dest"));
+    let ascending = diff_scans(&source, &dest).unwrap();
+    let mut reversed_source = source.clone();
+    reversed_source.files.reverse();
+    let mut reversed_dest = dest.clone();
+    reversed_dest.files.reverse();
+
+    let descending = diff_scans(&reversed_source, &reversed_dest).unwrap();
+
+    assert_eq!(ascending.renamed.len(), 256);
+    assert_eq!(ascending.renamed, descending.renamed);
+    assert!(ascending.added.is_empty());
+    assert!(ascending.removed.is_empty());
+}

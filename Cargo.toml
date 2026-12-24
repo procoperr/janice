@@ -2,19 +2,23 @@
 name = "janice"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "MIT"
 description = "A file sync tool that refuses to waste your time"
 repository = "https://github.com/procoperr/janice"
 readme = "README.md"
+include = ["/src", "/tests", "/benches", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 keywords = ["sync", "backup", "file-sync", "blake3", "rsync"]
 categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 ahash = "0.8"
-anyhow = "1.0"
-blake3 = "1.5"
+anyhow = "1.0.103"
+blake3 = { version = "1.5", features = ["rayon"], optional = true }
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 clap = { version = "4.5", features = ["derive"] }
+fs4 = "0.13.1"
 ignore = "0.4"
 owo-colors = "4.1"
 rayon = "1.8"
@@ -28,7 +32,7 @@ tempfile = "3.8"
 
 [features]
 default = ["blake3"]
-blake3 = []
+blake3 = ["dep:blake3"]
 sha256 = ["sha2"]
 
 [[bin]]
@@ -61,3 +65,7 @@ inherits = "release"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+tempfile = "3.8"
