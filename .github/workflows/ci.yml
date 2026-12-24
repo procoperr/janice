@@ -6,14 +6,137 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
+  select:
+    name: Select CI jobs
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+      jobs: ${{ steps.select.outputs.jobs }}
+      platforms: ${{ steps.select.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - id: select
+        name: Select checks for this revision
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import subprocess
+
+          repository = os.environ['GITHUB_REPOSITORY']
+          commit = os.environ['GITHUB_SHA']
+          notice = 'CI tested tree'
+
+          def github(path, *, paginate=False, **filters):
+              command = ['gh', 'api', '--method', 'GET', f'repos/{repository}/{path}']
+              if paginate:
+                  command.extend(['--paginate', '--slurp'])
+              for key, value in filters.items():
+                  command.extend(['-f', f'{key}={value}'])
+              return json.loads(subprocess.check_output(command, timeout=15))
+
+          def reusable_checks():
+              prs = github(f'commits/{commit}/pulls', per_page=100)
+              matches = [
+                  pr for pr in prs
+                  if pr['merged_at'] and pr['merge_commit_sha'] == commit
+                  and pr['base']['ref'] == 'main'
+                  and (pr['head']['repo'] or {}).get('full_name') == repository
+              ]
+              if len(matches) != 1:
+                  return 'rust', set()
+
+              runs = github('actions/workflows/ci.yml/runs', event='pull_request',
+                            head_sha=matches[0]['head']['sha'], per_page=1)['workflow_runs']
+              if not runs or runs[0]['head_repository']['full_name'] != repository:
+                  return 'rust', set()
+
+              run_id = runs[0]['id']
+              jobs = github(f'actions/runs/{run_id}/jobs', filter='latest', per_page=100)['jobs']
+              selector = next((job for job in jobs if job['name'] == 'Select CI jobs'
+                               and job['conclusion'] == 'success'), None)
+              if selector is None:
+                  return 'rust', set()
+
+              # A rerun can copy the job result without copying its annotations.
+              if selector['run_attempt'] > 1:
+                  history = github(f'actions/runs/{run_id}/jobs', paginate=True,
+                                   filter='all', per_page=100)
+                  selector = min(
+                      (job for page in history for job in page['jobs']
+                       if job['name'] == selector['name'] and job['conclusion'] == 'success'
+                       and job['started_at'] == selector['started_at']
+                       and job['completed_at'] == selector['completed_at']),
+                      key=lambda job: job['run_attempt'], default=selector,
+                  )
+
+              annotations = github(f'check-runs/{selector["id"]}/annotations', per_page=100)
+              evidence = [item['message'] for item in annotations
+                          if item['title'] == notice and item['annotation_level'] == 'notice']
+              tree = github(f'git/commits/{commit}')['tree']['sha']
+              for scope in ('rust', 'release'):
+                  if evidence == [f'{tree} {scope}']:
+                      print(f'Reusing checks from {os.environ["GITHUB_SERVER_URL"]}/{repository}/actions/runs/{run_id}')
+                      return scope, {job['name'] for job in jobs if job['conclusion'] == 'success'}
+              return 'rust', set()
+
+          scope, passed = 'rust', set()
+          try:
+              if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
+                  release_paths = {b'.github/workflows/release.yml',
+                                   b'.github/workflows/release-please.yml', b'dist-workspace.toml'}
+                  changes = subprocess.check_output(
+                      ['git', 'diff', '--name-only', '--no-renames', '-z', 'HEAD^1', 'HEAD', '--'],
+                      timeout=10).split(b'\0')[:-1]
+                  tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip()
+                  if changes and set(changes) <= release_paths:
+                      scope = 'release'
+                  print(f'::notice title={notice}::{tree} {scope}')
+              else:
+                  scope, passed = reusable_checks()
+          except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+              scope, passed = 'rust', set()
+              print(f'Running all Rust checks because CI evidence could not be verified ({type(error).__name__})')
+
+          checks = {
+              'format': 'Format Check', 'clippy': 'Clippy Lint', 'bench': 'Benchmark Check',
+              'docs': 'Documentation', 'security': 'Security Audit', 'minimal': 'Minimal Versions Check',
+          }
+          platforms = ('ubuntu-latest', 'macos-latest', 'windows-latest')
+          jobs = [key for key, name in checks.items() if scope == 'rust' and name not in passed]
+          targets = [platform for platform in platforms
+                     if scope == 'rust' and f'Test Suite ({platform}, stable)' not in passed]
+          print(f'Selected jobs {jobs} and platforms {targets}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'scope={scope}', f'jobs={json.dumps(jobs)}', f'platforms={json.dumps(targets)}',
+                    sep='\n', file=output)
+
   # Check code formatting
   format:
     name: Format Check
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.jobs), 'format')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +152,8 @@ jobs:
   # Clippy linting
   clippy:
     name: Clippy Lint
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.jobs), 'clippy')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,10 +187,12 @@ jobs:
   # Build and test
   test:
     name: Test Suite
+    needs: select
+    if: needs.select.outputs.platforms != '[]'
     runs-on: ${{ matrix.os == 'macos-latest' && 'macos-15' || matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.select.outputs.platforms) }}
         rust: [stable]
     steps:
       - uses: actions/checkout@v4
@@ -105,6 +232,8 @@ jobs:
   # Benchmark (allowed to fail, just to verify it compiles)
   bench:
     name: Benchmark Check
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.jobs), 'bench')
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -137,6 +266,8 @@ jobs:
   # Check documentation
   docs:
     name: Documentation
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.jobs), 'docs')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -152,6 +283,8 @@ jobs:
   # Security audit
   security:
     name: Security Audit
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.jobs), 'security')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -164,6 +297,8 @@ jobs:
   # Check that the project builds with minimal dependencies
   minimal-versions:
     name: Minimal Versions Check
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.jobs), 'minimal')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -177,3 +312,29 @@ jobs:
       - name: Check minimal versions
         run: cargo minimal-versions check
         continue-on-error: true
+
+  required:
+    name: Required CI
+    needs: [select, format, clippy, test]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify required results
+        shell: bash
+        env:
+          SELECT_RESULT: ${{ needs.select.result }}
+          SCOPE: ${{ needs.select.outputs.scope }}
+          FORMAT_RESULT: ${{ needs.format.result }}
+          CLIPPY_RESULT: ${{ needs.clippy.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          [[ "$SELECT_RESULT" == success ]]
+          case "$SCOPE" in
+            rust) expected=success ;;
+            release) expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          printf 'Expected %s. Format %s, Clippy %s, platform tests %s.\n' \
+            "$expected" "$FORMAT_RESULT" "$CLIPPY_RESULT" "$TEST_RESULT"
+          [[ "$FORMAT_RESULT" == "$expected" && "$CLIPPY_RESULT" == "$expected" && "$TEST_RESULT" == "$expected" ]]
