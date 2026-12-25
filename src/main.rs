@@ -21,11 +21,7 @@ use janice::SyncOptions;
 mod ssh;
 
 #[derive(Parser)]
-#[command(
-    name = "jan",
-    version,
-    about = "Beautifully fast, simple & reliable file syncing"
-)]
+#[command(name = "jan", version, about)]
 struct Cli {
     /// Source directory
     #[arg(required_unless_present = "receive_stdio")]
@@ -35,7 +31,7 @@ struct Cli {
     #[arg(required_unless_present = "receive_stdio")]
     dest: Option<PathBuf>,
 
-    /// Send to the configured destination on an OpenSSH host
+    /// Send to the configured destination on an OpenSSH host (Unix with BLAKE3)
     #[arg(long, conflicts_with_all = ["dry_run", "quick", "verify"])]
     ssh: bool,
 
@@ -58,7 +54,7 @@ struct Cli {
     #[arg(short, long)]
     yes: bool,
 
-    /// Quiet mode (no progress)
+    /// Suppress progress and skip confirmation
     #[arg(short, long)]
     quiet: bool,
 

@@ -3,7 +3,6 @@
     ".": {
       "release-type": "rust",
       "include-component-in-tag": false,
-      "bootstrap-sha": "c37f48f",
       "changelog-sections": [
         { "type": "feat", "section": "Features", "hidden": false },
         { "type": "fix", "section": "Bug Fixes", "hidden": false },

@@ -42,7 +42,9 @@ jobs:
         run: |
           import json
           import os
+          import re
           import subprocess
+          import tomllib
 
           repository = os.environ['GITHUB_REPOSITORY']
           commit = os.environ['GITHUB_SHA']
@@ -101,6 +103,35 @@ jobs:
                       return scope, {job['name'] for job in jobs if job['conclusion'] == 'success'}
               return 'rust', set()
 
+          def version_only(changes):
+              paths = {b'Cargo.toml', b'Cargo.lock', b'.release-please-manifest.json', b'CHANGELOG.md'}
+              if set(changes) != paths or os.environ.get('GITHUB_HEAD_REF') != (
+                  'release-please--branches--main--components--janice'
+              ):
+                  return False
+
+              versions, manifests, locks, releases = [], [], [], []
+              for ref in ('HEAD^1', 'HEAD'):
+                  manifest, lock, release = [
+                      parse(subprocess.check_output(['git', 'show', f'{ref}:{path}'],
+                                                    text=True, timeout=10))
+                      for path, parse in [('Cargo.toml', tomllib.loads), ('Cargo.lock', tomllib.loads),
+                                          ('.release-please-manifest.json', json.loads)]
+                  ]
+                  version = manifest['package'].pop('version')
+                  if not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version):
+                      return False
+                  root = [p for p in lock['package'] if p['name'] == 'janice' and 'source' not in p]
+                  if len(root) != 1 or root[0].pop('version') != version or release.pop('.') != version:
+                      return False
+                  versions.append(tuple(map(int, version.split('.'))))
+                  manifests.append(manifest)
+                  locks.append(lock)
+                  releases.append(release)
+
+              return (versions[0] < versions[1] and manifests[0] == manifests[1]
+                      and locks[0] == locks[1] and releases[0] == releases[1])
+
           scope, passed = 'rust', set()
           try:
               if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
@@ -110,7 +141,7 @@ jobs:
                       ['git', 'diff', '--name-only', '--no-renames', '-z', 'HEAD^1', 'HEAD', '--'],
                       timeout=10).split(b'\0')[:-1]
                   tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip()
-                  if changes and set(changes) <= release_paths:
+                  if (changes and set(changes) <= release_paths) or version_only(changes):
                       scope = 'release'
                   print(f'::notice title={notice}::{tree} {scope}')
               else:
@@ -121,7 +152,7 @@ jobs:
 
           checks = {
               'format': 'Format Check', 'clippy': 'Clippy Lint', 'bench': 'Benchmark Check',
-              'docs': 'Documentation', 'security': 'Security Audit', 'minimal': 'Minimal Versions Check',
+              'docs': 'Documentation', 'security': 'Security Audit',
           }
           platforms = ('ubuntu-latest', 'macos-latest', 'windows-latest')
           jobs = [key for key, name in checks.items() if scope == 'rust' and name not in passed]
@@ -164,25 +195,19 @@ jobs:
           components: clippy
 
       - name: Cache cargo registry
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Cache cargo index
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-
       - name: Cache cargo build
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # Build and test
   test:
@@ -203,31 +228,29 @@ jobs:
           toolchain: ${{ matrix.rust }}
 
       - name: Cache cargo registry
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Cache cargo index
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-
       - name: Cache cargo build
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --locked --release --verbose
 
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
-      - name: Run tests with all features
-        run: cargo test --all-features --verbose
+      - name: Test the minimum supported Rust version
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 test --locked
+          cargo +1.85.0 test --locked --no-default-features --features sha256
 
   # Benchmark (allowed to fail, just to verify it compiles)
   bench:
@@ -243,25 +266,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Cache cargo index
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-
       - name: Cache cargo build
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build benchmarks
-        run: cargo bench --no-run
+        run: cargo bench --locked --no-run
 
   # Check documentation
   docs:
@@ -276,7 +293,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check documentation
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -289,29 +306,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run security audit
-        uses: actions-rs/audit-check@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-  # Check that the project builds with minimal dependencies
-  minimal-versions:
-    name: Minimal Versions Check
-    needs: select
-    if: contains(fromJSON(needs.select.outputs.jobs), 'minimal')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-
-      - name: Install cargo-minimal-versions
-        run: cargo install cargo-minimal-versions
-
-      - name: Check minimal versions
-        run: cargo minimal-versions check
-        continue-on-error: true
+      - name: Scan the committed Cargo lockfile
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          name=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          url="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$name.tgz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "$url" -o "$archive"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$name/cargo-audit"
+          "$RUNNER_TEMP/$name/cargo-audit" audit --file Cargo.lock
 
   required:
     name: Required CI
