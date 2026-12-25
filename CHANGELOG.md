@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/procoperr/janice/compare/v0.4.0...v0.4.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* align crate metadata and verify automatic releases ([8701bf4](https://github.com/procoperr/janice/commit/8701bf45395927b20c99a93f543a985f3b200fdc))
+
 ## [0.4.0](https://github.com/procoperr/janice/compare/v0.3.0...v0.4.0) (2026-12-24)
 
 
