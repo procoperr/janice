@@ -5,15 +5,55 @@ on:
     branches:
       - main
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.merged.outputs.tag }}
+      pull-request: ${{ steps.merged.outputs.pull-request }}
     steps:
+      - name: Identify a merged release PR
+        id: merged
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          number="$(gh api "$repo/commits/$GITHUB_SHA/pulls?per_page=100" |
+            jq -r --arg sha "$GITHUB_SHA" --arg repository "$GITHUB_REPOSITORY" '
+              map(select(.merged_at and .merge_commit_sha == $sha and .base.ref == "main"
+                and .head.repo.full_name == $repository
+                and .head.ref == "release-please--branches--main--components--janice"
+                and any(.labels[]; .name == "autorelease: pending")))
+              | if length == 1 then .[0].number elif length == 0 then empty else error("Ambiguous release PR") end')"
+          if [[ -z "$number" ]]; then
+            exit 0
+          fi
+          version="$(gh api "$repo/contents/.release-please-manifest.json?ref=$GITHUB_SHA" --jq .content |
+            base64 --decode | jq -er '."."')"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf 'tag=v%s\npull-request=%s\n' "$version" "$number" >> "$GITHUB_OUTPUT"
       - uses: googleapis/release-please-action@v4
+        if: steps.merged.outputs.tag == ''
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           skip-github-release: true
+
+  publish:
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag }}
+      commit: ${{ github.sha }}
+      release-pr: ${{ fromJSON(needs.release-please.outputs.pull-request || '0') }}
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

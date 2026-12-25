@@ -1,4 +1,4 @@
-//! A file sync tool that refuses to waste your time.
+#![doc = env!("CARGO_PKG_DESCRIPTION")]
 
 pub mod core;
 #[cfg(unix)]
